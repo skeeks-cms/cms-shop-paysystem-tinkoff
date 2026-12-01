@@ -147,6 +147,26 @@ class TinkoffController extends Controller
                     // оплаченному счёту — реальные деньги: записываем отдельным платежом без
                     // привязки к счёту, бухгалтер увидит его в неразнесённых (переплата).
                     $existing = $paymentId !== '' ? ShopPayment::find()->andWhere(['external_id' => $paymentId, 'shop_pay_system_id' => $shopBill->shop_pay_system_id])->one() : null;
+                    if (!$existing && $paymentId !== '') {
+                        // Платёж прежней версии: PaymentId только в external_data, external_id
+                        // пуст. Ищем среди платежей этого счёта и дописываем external_id.
+                        $candidates = ShopPayment::find()
+                            ->andWhere(['or',
+                                ['id' => $shopBill->shop_payment_id ?: 0],
+                                ['id' => \skeeks\cms\shop\models\ShopBill2payment::find()->select('shop_payment_id')->andWhere(['shop_bill_id' => $shopBill->id])],
+                            ])
+                            ->andWhere(['or', ['external_id' => null], ['external_id' => '']])
+                            ->all();
+                        foreach ($candidates as $candidate) {
+                            $old = is_array($candidate->external_data) ? $candidate->external_data : (array)Json::decode((string)$candidate->external_data);
+                            if ((string)ArrayHelper::getValue($old, 'PaymentId') === $paymentId) {
+                                $candidate->external_id = $paymentId;
+                                $candidate->updateAttributes(['external_id']);
+                                $existing = $candidate;
+                                break;
+                            }
+                        }
+                    }
                     if ($existing) {
                         \Yii::info("Повтор уведомления по счёту №{$shopBill->id}, платёж банка {$paymentId}: уже учтён", static::class);
                         $transaction->commit();

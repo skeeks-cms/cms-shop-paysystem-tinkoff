@@ -95,6 +95,32 @@ try {
     $bp = (int)\skeeks\cms\shop\models\ShopPaymentAllocationOp::find()->andWhere(['action' => 'bill-paid', 'shop_bill_id' => $b->id])->count();
     check($bp === 1, 'переход «счёт оплачен» от шлюза записан ровно один раз');
 
+    echo "--- повтор уведомления по платежу прежней версии (PaymentId только в external_data)\n";
+    $lb = $bill();
+    $lp = new ShopPayment();
+    $lp->setAttributes(['is_debit' => 1, 'amount' => 100, 'currency_code' => 'RUB', 'shop_pay_system_id' => $paySystemId, 'comment' => 'old acquiring'], false);
+    $lp->cms_site_id = Yii::$app->skeeks->site->id;
+    $lp->external_data = ['PaymentId' => 'legacy-'.$lb->id, 'Status' => 'CONFIRMED'];
+    $lp->save(false);
+    $db->createCommand()->update('shop_bill', ['paid_at' => time(), 'shop_payment_id' => $lp->id], ['id' => $lb->id])->execute();
+    $before = (int)ShopPayment::find()->count();
+    $r = $notify(ShopBill::findOne($lb->id), 'legacy-'.$lb->id);
+    check($r === 'OK' && (int)ShopPayment::find()->count() === $before && ShopPayment::findOne($lp->id)->external_id === 'legacy-'.$lb->id, 'повтор узнан: нового платежа нет, external_id дописан');
+
+    echo "--- подтверждение банка после частичной оплаты другим способом\n";
+    $pb = $bill();
+    $manual = new ShopPayment();
+    $manual->setAttributes(['is_debit' => 1, 'amount' => 40, 'currency_code' => 'RUB', 'comment' => 'manual 40', 'cms_user_id' => $pb->cms_user_id], false);
+    $manual->cms_site_id = Yii::$app->skeeks->site->id;
+    $manual->bills = [$pb->id];
+    $manual->save(false);
+    $r = $notify(ShopBill::findOne($pb->id), 'late-'.$pb->id);
+    $pb = ShopBill::findOne($pb->id);
+    $bank = ShopPayment::find()->andWhere(['external_id' => 'late-'.$pb->id])->one();
+    $link = \skeeks\cms\shop\models\ShopBill2payment::find()->select('amount')->andWhere(['shop_bill_id' => $pb->id, 'shop_payment_id' => $bank->id])->scalar();
+    check($r === 'OK' && $pb->paid_at && $pb->paidTotal === 100.0 && round((float)$link, 2) === 60.0 && $bank->freeAmount === 40.0,
+        'счёт оплачен ровно на 100: 40 + 60 из банка, 40 банка — аванс клиента');
+
     echo "--- счёт заказа\n";
     $orderId = (int)$db->createCommand('SELECT id FROM shop_order ORDER BY id DESC LIMIT 1')->queryScalar();
     if ($orderId) {
