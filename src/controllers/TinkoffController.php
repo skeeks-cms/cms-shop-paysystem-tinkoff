@@ -101,8 +101,11 @@ class TinkoffController extends Controller
 
             // Подлинность: подпись терминала этого счёта. До неё ничего не меняем.
             $handler = $shopBill->shopPaySystem ? $shopBill->shopPaySystem->handler : null;
-            if (!$handler instanceof TinkoffPaysystemHandler || !$handler->isNotificationValid($data)) {
-                throw new Exception('Уведомление не прошло проверку подписи банка.');
+            if (!$handler instanceof TinkoffPaysystemHandler) {
+                throw new Exception("Уведомление по счёту №{$shopBill->id} отклонено: способ оплаты счёта — не Т-Банк.");
+            }
+            if ($reason = $handler->notificationError($data)) {
+                throw new Exception("Уведомление по счёту №{$shopBill->id} отклонено: {$reason}.");
             }
 
             if ($shopBill->id != $data['OrderId']) {

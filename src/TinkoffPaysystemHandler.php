@@ -67,10 +67,43 @@ class TinkoffPaysystemHandler extends PaysystemHandler
      */
     public function isNotificationValid(array $data)
     {
+        return $this->notificationError($data) === null;
+    }
+
+    /**
+     * Почему уведомление не принято (null — подпись верна). Причина без секретов —
+     * для журнала: при жалобе сайта видно, что не так с настройками терминала.
+     * Пароль — то же поле terminal_password, что подписывает Init, без обработки.
+     *
+     * @param array $data
+     * @return string|null
+     */
+    public function notificationError(array $data)
+    {
         $token = (string)ArrayHelper::getValue($data, 'Token');
-        if ($token === '' || (string)$this->terminal_password === '' || (string)ArrayHelper::getValue($data, 'TerminalKey') !== (string)$this->terminal_key) {
-            return false;
+        if ($token === '') {
+            return 'в уведомлении нет подписи Token';
         }
+        if ((string)$this->terminal_password === '') {
+            return 'в настройках способа оплаты не задан пароль терминала';
+        }
+        if ((string)ArrayHelper::getValue($data, 'TerminalKey') !== (string)$this->terminal_key) {
+            return 'ключ терминала в уведомлении ('.ArrayHelper::getValue($data, 'TerminalKey').') не совпадает с ключом в настройках способа оплаты';
+        }
+        if (!$this->isTokenValid($data, $token)) {
+            return 'подпись Token не совпала: пароль терминала в настройках не тот, которым подписано уведомление (менялся в кабинете банка?)';
+        }
+
+        return null;
+    }
+
+    /**
+     * @param array  $data
+     * @param string $token
+     * @return bool
+     */
+    protected function isTokenValid(array $data, $token)
+    {
 
         $copyData = [];
         foreach ($data as $key => $value) {

@@ -73,10 +73,10 @@ try {
     $f = $bill();
     $r = $notify($f, 'test-fake-'.$f->id, 'wrong-password');
     $f->refresh();
-    check($r !== 'OK' && !$f->paid_at && !ShopPayment::find()->andWhere(['external_id' => 'test-fake-'.$f->id])->exists(), 'поддельная подпись — счёт и платежи не меняются');
+    check($r !== 'OK' && strpos((string)$r, 'подпись Token не совпала') !== false && !$f->paid_at && !ShopPayment::find()->andWhere(['external_id' => 'test-fake-'.$f->id])->exists(), 'поддельная подпись — счёт и платежи не меняются, причина понятна');
     $r = $notify($f, 'test-fake2-'.$f->id, 'test-password', 'OtherTerminal');
     $f->refresh();
-    check($r !== 'OK' && !$f->paid_at, 'чужой терминал — отказ');
+    check($r !== 'OK' && strpos((string)$r, 'ключ терминала') !== false && !$f->paid_at, 'чужой терминал — отказ с понятной причиной');
 
     echo "--- счёт без заказа, повтор уведомления\n";
     $b = $bill();
