@@ -1,0 +1,105 @@
+<?php
+/**
+ * Уведомление Т-Банка CONFIRMED: повтор не создаёт второй платёж, счёт без заказа
+ * оплачивается без ошибки, счёт заказа отмечает и заказ. Плюс защита оплаты
+ * заказа с частично оплаченным счётом (cms-shop OrderController). На локальной
+ * базе, всё в транзакции с откатом; к банку запросов нет.
+ *
+ * TINKOFF_NOTIFY_TEST=local php tests/notify-repeat.php
+ */
+if (getenv('TINKOFF_NOTIFY_TEST') !== 'local') {
+    throw new RuntimeException('Set TINKOFF_NOTIFY_TEST=local.');
+}
+define('ROOT_DIR', getenv('TEST_APP_ROOT') ?: '/app');
+define('YII_ENV', 'dev');
+define('YII_DEBUG', true);
+require ROOT_DIR.'/vendor/skeeks/cms/bootstrap.php';
+$config = new Yiisoft\Config\Config(new Yiisoft\Config\ConfigPaths(ROOT_DIR, 'config'), null, [Yiisoft\Config\Modifier\RecursiveMerge::groups('web', 'web-'.ENV, 'params', 'params-web-'.ENV)], 'params-web-'.ENV);
+$c = $config->get($config->has('web-'.ENV) ? 'web-'.ENV : 'web');
+$c['components']['request']['scriptFile'] = ROOT_DIR.'/frontend/web/index.php';
+$c['components']['request']['scriptUrl'] = '/index.php';
+$c['components']['user']['enableSession'] = false;
+new yii\web\Application($c);
+Yii::$app->errorHandler->unregister();
+
+use skeeks\cms\shop\controllers\OrderController;
+use skeeks\cms\shop\models\ShopBill;
+use skeeks\cms\shop\models\ShopOrder;
+use skeeks\cms\shop\models\ShopPayment;
+use skeeks\cms\shop\tinkoff\controllers\TinkoffController;
+
+$checks = 0;
+function check($ok, $message)
+{
+    global $checks;
+    if (!$ok) {
+        throw new RuntimeException('FAIL: '.$message);
+    }
+    ++$checks;
+    echo "ok   {$message}\n";
+}
+
+$db = Yii::$app->db;
+$tx = $db->beginTransaction();
+try {
+    $paySystemId = (int)($db->createCommand("SELECT id FROM shop_pay_system WHERE component LIKE '%tinkoff%' LIMIT 1")->queryScalar() ?: 9);
+    $bill = function (array $attrs = []) use ($db, $paySystemId) {
+        $db->createCommand()->insert('shop_bill', array_merge(['created_at' => time(), 'shop_pay_system_id' => $paySystemId, 'amount' => 100,
+            'currency_code' => 'RUB', 'code' => 'tnk-'.uniqid('', true), 'description' => 'tinkoff notify test', 'cms_user_id' => (int)$db->createCommand('SELECT id FROM cms_user ORDER BY id LIMIT 1')->queryScalar()], $attrs))->execute();
+        return ShopBill::findOne((int)$db->getLastInsertID());
+    };
+    $notify = function (ShopBill $bill, $paymentId) {
+        Yii::$app->request->setRawBody(json_encode(['OrderId' => (string)$bill->id, 'Amount' => 10000, 'Status' => 'CONFIRMED', 'PaymentId' => $paymentId]));
+        $controller = new TinkoffController('tinkoff', Yii::$app);
+        return $controller->actionNotify();
+    };
+
+    echo "--- счёт без заказа, повтор уведомления\n";
+    $b = $bill();
+    $r1 = $notify($b, 'test-pay-'.$b->id);
+    $r2 = $notify($b, 'test-pay-'.$b->id);
+    $b->refresh();
+    $count = (int)ShopPayment::find()->andWhere(['external_id' => 'test-pay-'.$b->id])->count();
+    check($r1 === 'OK' && $r2 === 'OK', 'оба уведомления ответили OK (банк перестанет повторять)');
+    check($b->paid_at && $b->shop_payment_id && $count === 1, 'счёт без заказа оплачен, платёж ровно один');
+    check(ShopPayment::findOne($b->shop_payment_id)->external_id === 'test-pay-'.$b->id, 'у платежа сохранён идентификатор платежа банка');
+
+    echo "--- счёт заказа\n";
+    $orderId = (int)$db->createCommand('SELECT id FROM shop_order ORDER BY id DESC LIMIT 1')->queryScalar();
+    if ($orderId) {
+        $db->createCommand()->update('shop_order', ['paid_at' => null], ['id' => $orderId])->execute();
+        $ob = $bill(['shop_order_id' => $orderId]);
+        $r = $notify($ob, 'test-pay-'.$ob->id);
+        $ob->refresh();
+        check($r === 'OK' && $ob->paid_at && ShopOrder::findOne($orderId)->paid_at, 'счёт заказа и заказ отмечены оплаченными');
+    } else {
+        echo "skip заказов нет\n";
+    }
+
+    echo "--- оплата заказа с частично оплаченным счётом\n";
+    if ($orderId) {
+        $db->createCommand()->update('shop_order', ['paid_at' => null], ['id' => $orderId])->execute();
+        $db->createCommand()->update('shop_bill', ['closed_at' => time()], ['shop_order_id' => $orderId])->execute();
+        $pb = $bill(['shop_order_id' => $orderId, 'amount' => 1000]);
+        $p = new ShopPayment();
+        $p->setAttributes(['is_debit' => 1, 'amount' => 400, 'currency_code' => 'RUB', 'comment' => 'tinkoff notify test'], false);
+        $p->cms_site_id = Yii::$app->skeeks->site->id;
+        $p->bills = [$pb->id];
+        $p->save(false);
+        $controller = new OrderController('order', Yii::$app);
+        $method = new ReflectionMethod($controller, 'payBlockedMessage');
+        $method->setAccessible(true);
+        $msg = $method->invoke($controller, ShopOrder::findOne($orderId));
+        check($msg && strpos($msg['text'], '600') !== false, 'частично оплаченный счёт заказа — в шлюз не ведём, остаток 600');
+        $db->createCommand()->update('shop_bill', ['closed_at' => time()], ['id' => $pb->id])->execute();
+        check($method->invoke($controller, ShopOrder::findOne($orderId)) === null, 'без оплаченных счетов — заказ уходит в шлюз как раньше');
+    }
+} catch (Throwable $e) {
+    $tx->rollBack();
+    echo "\n".$e->getMessage()."\n".$e->getFile().':'.$e->getLine()."\n";
+    exit(1);
+}
+$tx->rollBack();
+\skeeks\cms\shop\payment\PaymentAllocator::dropPending();
+
+echo "\nall {$checks} checks passed\n";

@@ -44,7 +44,8 @@ class TinkoffController extends Controller
             throw new Exception('Bill not found');
         }
 
-        return $this->redirect($bill->shopOrder->getUrl(\Yii::$app->request->get()));
+        // Счёт без заказа (счёт услуги) — обратно на страницу счёта.
+        return $this->redirect($bill->shopOrder ? $bill->shopOrder->getUrl(\Yii::$app->request->get()) : $bill->url);
     }
 
 
@@ -74,7 +75,8 @@ class TinkoffController extends Controller
     {
         \Yii::info("actionNotify", static::class);
 
-        $json = file_get_contents('php://input');
+        // Тело запроса через Request: то же php://input, но его можно подставить в тесте.
+        $json = \Yii::$app->request->getRawBody();
         \Yii::info("JSON: ".$json, static::class);
 
         try {
@@ -124,18 +126,36 @@ class TinkoffController extends Controller
             if ($data['Status'] == "CONFIRMED") {
                 \Yii::info("Успешный платеж", static::class);
 
-                $transaction = \Yii::$app->db->beginTransaction();
+                $paymentId = trim((string)ArrayHelper::getValue($data, 'PaymentId'));
+                $db = \Yii::$app->db;
+                $transaction = $db->beginTransaction();
 
                 try {
+                    // Банк повторяет уведомление, пока не получит OK: один платёж банка — один
+                    // ShopPayment. Счёт блокируется, повтор ждёт и видит уже созданный платёж.
+                    $db->createCommand('SELECT id FROM '.$db->quoteTableName(ShopBill::tableName()).' WHERE id = :id FOR UPDATE', [':id' => (int)$shopBill->id])->execute();
+                    $shopBill->refresh();
+
+                    $existing = $paymentId !== '' ? ShopPayment::find()->andWhere(['external_id' => $paymentId, 'shop_pay_system_id' => $shopBill->shop_pay_system_id])->one() : null;
+                    if ($existing || ($shopBill->paid_at && $shopBill->shop_payment_id)) {
+                        \Yii::info("Повтор уведомления по счёту №{$shopBill->id}, платёж банка {$paymentId}: уже учтён", static::class);
+                        $transaction->commit();
+                        $this->layout = false;
+                        return "OK";
+                    }
 
                     $payment = new ShopPayment();
                     $payment->cms_user_id = $shopBill->cms_user_id;
+                    $payment->cms_company_id = $shopBill->cms_company_id;
                     $payment->shop_pay_system_id = $shopBill->shop_pay_system_id;
                     $payment->shop_order_id = $shopBill->shop_order_id;
                     $payment->amount = $shopBill->amount;
                     $payment->currency_code = $shopBill->currency_code;
                     $payment->comment = "Оплата по счету №{$shopBill->id} от ".\Yii::$app->formatter->asDate($shopBill->created_at);
                     $payment->external_data = $data;
+                    if ($paymentId !== '') {
+                        $payment->external_id = $paymentId;
+                    }
 
                     if (!$payment->save()) {
                         throw new Exception("Не сохранился платеж: ".print_r($payment->errors, true));
@@ -149,20 +169,24 @@ class TinkoffController extends Controller
                         throw new Exception("Не обновился счет: ".print_r($shopBill->errors, true));
                     }
 
-                    $shopBill->shopOrder->paid_at = time();
-                    $shopBill->shopOrder->save();
-
+                    // Счёт без заказа (счёт услуги CRM) — оплачен только счёт.
+                    if ($shopOrder = $shopBill->shopOrder) {
+                        $shopOrder->paid_at = time();
+                        $shopOrder->save();
+                    }
 
                     $transaction->commit();
-                } catch (\Exception $e) {
-                    $transaction->rollBack();
+                } catch (\Throwable $e) {
+                    if ($transaction->getIsActive()) {
+                        $transaction->rollBack();
+                    }
                     \Yii::error($e->getMessage(), static::class);
                     return $e->getMessage();
                 }
 
             }
 
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             \Yii::error($e->getMessage(), static::class);
             return $e->getMessage();
         }
