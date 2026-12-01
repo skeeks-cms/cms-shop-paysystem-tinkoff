@@ -56,6 +56,35 @@ class TinkoffPaysystemHandler extends PaysystemHandler
     }
 
 
+    /**
+     * Подлинность уведомления банка: ключ терминала совпадает, Token — подпись
+     * параметров корневого объекта с паролем терминала (как у запросов, @see
+     * https://www.tbank.ru/kassa/dev/payments/#section/Uvedomleniya-ob-operaciyah).
+     * Вложенные объекты в подписи не участвуют, логические значения — "true"/"false".
+     *
+     * @param array $data тело уведомления
+     * @return bool
+     */
+    public function isNotificationValid(array $data)
+    {
+        $token = (string)ArrayHelper::getValue($data, 'Token');
+        if ($token === '' || (string)$this->terminal_password === '' || (string)ArrayHelper::getValue($data, 'TerminalKey') !== (string)$this->terminal_key) {
+            return false;
+        }
+
+        $copyData = [];
+        foreach ($data as $key => $value) {
+            if ($key === 'Token' || is_array($value) || is_object($value)) {
+                continue;
+            }
+            $copyData[$key] = is_bool($value) ? ($value ? 'true' : 'false') : (string)$value;
+        }
+        $copyData['Password'] = (string)$this->terminal_password;
+        ksort($copyData);
+
+        return hash_equals(hash('sha256', implode($copyData)), strtolower($token));
+    }
+
     public function rules()
     {
         return ArrayHelper::merge(parent::rules(), [

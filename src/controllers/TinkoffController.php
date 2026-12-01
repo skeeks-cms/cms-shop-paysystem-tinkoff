@@ -10,6 +10,7 @@ namespace skeeks\cms\shop\tinkoff\controllers;
 
 use skeeks\cms\shop\models\ShopBill;
 use skeeks\cms\shop\models\ShopPayment;
+use skeeks\cms\shop\tinkoff\TinkoffPaysystemHandler;
 use yii\base\Exception;
 use yii\helpers\ArrayHelper;
 use yii\helpers\Json;
@@ -87,7 +88,7 @@ class TinkoffController extends Controller
 
             $data = Json::decode($json);
 
-            if (!isset($data['OrderId']) && !$data['OrderId']) {
+            if (!is_array($data) || empty($data['OrderId'])) {
                 throw new Exception('Некорректны запрос от банка нет order id.');
             }
 
@@ -96,6 +97,12 @@ class TinkoffController extends Controller
              */
             if (!$shopBill = ShopBill::findOne($data['OrderId'])) {
                 throw new Exception('Заказ не найден в базе.');
+            }
+
+            // Подлинность: подпись терминала этого счёта. До неё ничего не меняем.
+            $handler = $shopBill->shopPaySystem ? $shopBill->shopPaySystem->handler : null;
+            if (!$handler instanceof TinkoffPaysystemHandler || !$handler->isNotificationValid($data)) {
+                throw new Exception('Уведомление не прошло проверку подписи банка.');
             }
 
             if ($shopBill->id != $data['OrderId']) {
@@ -136,9 +143,33 @@ class TinkoffController extends Controller
                     $db->createCommand('SELECT id FROM '.$db->quoteTableName(ShopBill::tableName()).' WHERE id = :id FOR UPDATE', [':id' => (int)$shopBill->id])->execute();
                     $shopBill->refresh();
 
+                    // Повтор — только тот же платёж банка. Другой подтверждённый платёж по уже
+                    // оплаченному счёту — реальные деньги: записываем отдельным платежом без
+                    // привязки к счёту, бухгалтер увидит его в неразнесённых (переплата).
                     $existing = $paymentId !== '' ? ShopPayment::find()->andWhere(['external_id' => $paymentId, 'shop_pay_system_id' => $shopBill->shop_pay_system_id])->one() : null;
-                    if ($existing || ($shopBill->paid_at && $shopBill->shop_payment_id)) {
+                    if ($existing) {
                         \Yii::info("Повтор уведомления по счёту №{$shopBill->id}, платёж банка {$paymentId}: уже учтён", static::class);
+                        $transaction->commit();
+                        $this->layout = false;
+                        return "OK";
+                    }
+                    if ($shopBill->paid_at) {
+                        $extra = new ShopPayment();
+                        $extra->cms_user_id = $shopBill->cms_user_id;
+                        $extra->cms_company_id = $shopBill->cms_company_id;
+                        $extra->shop_pay_system_id = $shopBill->shop_pay_system_id;
+                        $extra->shop_order_id = $shopBill->shop_order_id;
+                        $extra->amount = $shopBill->amount;
+                        $extra->currency_code = $shopBill->currency_code;
+                        $extra->comment = "Повторная оплата по уже оплаченному счету №{$shopBill->id}: разберите (переплата или возврат)";
+                        $extra->external_data = $data;
+                        if ($paymentId !== '') {
+                            $extra->external_id = $paymentId;
+                        }
+                        if (!$extra->save()) {
+                            throw new Exception("Не сохранился платеж: ".print_r($extra->errors, true));
+                        }
+                        \Yii::warning("Повторная оплата по счёту №{$shopBill->id}, платёж банка {$paymentId}: записан платёж №{$extra->id} без привязки", static::class);
                         $transaction->commit();
                         $this->layout = false;
                         return "OK";

@@ -48,11 +48,35 @@ try {
             'currency_code' => 'RUB', 'code' => 'tnk-'.uniqid('', true), 'description' => 'tinkoff notify test', 'cms_user_id' => (int)$db->createCommand('SELECT id FROM cms_user ORDER BY id LIMIT 1')->queryScalar()], $attrs))->execute();
         return ShopBill::findOne((int)$db->getLastInsertID());
     };
-    $notify = function (ShopBill $bill, $paymentId) {
-        Yii::$app->request->setRawBody(json_encode(['OrderId' => (string)$bill->id, 'Amount' => 10000, 'Status' => 'CONFIRMED', 'PaymentId' => $paymentId]));
+    // Тестовый терминал в транзакции: настоящие ключи стенда не используются.
+    $db->createCommand()->update('shop_pay_system', ['component_config' => serialize([
+        'terminal_key' => 'TestTerminal', 'terminal_password' => 'test-password', 'is_receipt' => '0', 'tinkoff_url' => 'https://securepay.tinkoff.ru/v2/',
+    ])], ['id' => $paySystemId])->execute();
+    $sign = function (array $data, $password = 'test-password') {
+        $copy = [];
+        foreach ($data as $k => $v) {
+            $copy[$k] = is_bool($v) ? ($v ? 'true' : 'false') : (string)$v;
+        }
+        $copy['Password'] = $password;
+        ksort($copy);
+        $data['Token'] = hash('sha256', implode($copy));
+        return $data;
+    };
+    $notify = function (ShopBill $bill, $paymentId, $password = 'test-password', $terminal = 'TestTerminal') use ($sign) {
+        $data = $sign(['TerminalKey' => $terminal, 'OrderId' => (string)$bill->id, 'Success' => true, 'Status' => 'CONFIRMED', 'PaymentId' => $paymentId, 'Amount' => 10000], $password);
+        Yii::$app->request->setRawBody(json_encode($data));
         $controller = new TinkoffController('tinkoff', Yii::$app);
         return $controller->actionNotify();
     };
+
+    echo "--- подлинность уведомления\n";
+    $f = $bill();
+    $r = $notify($f, 'test-fake-'.$f->id, 'wrong-password');
+    $f->refresh();
+    check($r !== 'OK' && !$f->paid_at && !ShopPayment::find()->andWhere(['external_id' => 'test-fake-'.$f->id])->exists(), 'поддельная подпись — счёт и платежи не меняются');
+    $r = $notify($f, 'test-fake2-'.$f->id, 'test-password', 'OtherTerminal');
+    $f->refresh();
+    check($r !== 'OK' && !$f->paid_at, 'чужой терминал — отказ');
 
     echo "--- счёт без заказа, повтор уведомления\n";
     $b = $bill();
@@ -63,6 +87,13 @@ try {
     check($r1 === 'OK' && $r2 === 'OK', 'оба уведомления ответили OK (банк перестанет повторять)');
     check($b->paid_at && $b->shop_payment_id && $count === 1, 'счёт без заказа оплачен, платёж ровно один');
     check(ShopPayment::findOne($b->shop_payment_id)->external_id === 'test-pay-'.$b->id, 'у платежа сохранён идентификатор платежа банка');
+    $r3 = $notify($b, 'test-pay2-'.$b->id);
+    $b->refresh();
+    $second = ShopPayment::find()->andWhere(['external_id' => 'test-pay2-'.$b->id])->one();
+    check($r3 === 'OK' && $second && (int)$b->shop_payment_id !== (int)$second->id
+        && !\skeeks\cms\shop\models\ShopBill2payment::find()->andWhere(['shop_payment_id' => $second->id])->exists(), 'второй реальный платёж по оплаченному счёту записан отдельно, без привязки (переплата для разбора)');
+    $bp = (int)\skeeks\cms\shop\models\ShopPaymentAllocationOp::find()->andWhere(['action' => 'bill-paid', 'shop_bill_id' => $b->id])->count();
+    check($bp === 1, 'переход «счёт оплачен» от шлюза записан ровно один раз');
 
     echo "--- счёт заказа\n";
     $orderId = (int)$db->createCommand('SELECT id FROM shop_order ORDER BY id DESC LIMIT 1')->queryScalar();
